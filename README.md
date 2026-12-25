@@ -16,7 +16,8 @@ Every claim in this write up is backed by a screenshot or a raw evidence file in
 | **What did I build?** | One Okta tenant with a SAML app, an OIDC app, and a SCIM provisioned app, plus a group rule that assigns Sales users automatically. |
 | **How did I prove it works?** | I captured the signed SAML response Okta sent, decoded the OIDC tokens, pulled the provisioned user back out of a SCIM server with an API call, and showed rule managed group membership. |
 | **Tools** | Okta Integrator tenant, Template SAML 1.1 app, OIDC web app, SCIM 2.0 Test App (Header Auth), httpbin.org, OpenID Connect Debugger, ngrok, curl |
-| **Built on** | September 16, 2026 |
+| **Did I test what happens when someone leaves?** | Yes. I removed an app from a test user, then deactivated the user, and checked the SCIM account, the access token, the refresh token, and the session after each step (Part 5). |
+| **Built on** | September 16, 2026. Leaver test and second timing run added December 25, 2026. |
 
 ---
 
@@ -68,6 +69,9 @@ And **Lifecycle Management** is the rule that says: "Anyone who joins the Sales 
   (Part 1)                       (Part 2)                     (Part 3)
 
   Group rule: user.department equals "Sales"  →  Sales Team Auto   (Part 4)
+
+  Leaver test: remove an app, then deactivate the user, then check
+  the account, the tokens, and the session                         (Part 5)
 ```
 
 ---
@@ -396,8 +400,201 @@ The Okta System Log gives second level timestamps for the whole chain.
 * Changing Thomas's profile, joining the group, and receiving the app all landed in the **same second** (the log only records whole seconds).
 * The group and app steps for Thomas were performed by **Okta System**, not a person. That is the proof this is automation and not someone clicking Assign.
 
+### Second timing run: a clean before and after
+The first timing above used users who were already in the group. To get a cleaner before and after, I ran it again on a brand new user, Robert Duran, and kept the clock in view.
+
+1. **Before (3:19 PM).** Robert's Department was Marketing. His Groups tab listed only Everyone, and his Applications tab said "No apps assigned to this user."
+2. **The change.** I edited his profile, set Department to Sales, and saved.
+3. **After (3:21 PM).** His Groups tab listed Sales Team Auto, "Managed by Auto Assign Sales Department," and Lab SAML App appeared in Applications, assigned through that group.
+
+![Before, Department Marketing](screenshots/lcm_timing/11a_lcm_timing_before_department_marketing.png)
+*Beginning: Department is Marketing.*
+
+![Before, no Sales group](screenshots/lcm_timing/11b_lcm_timing_before_no_sales_group.png)
+*Before: Groups shows only Everyone.*
+
+![Before, no apps](screenshots/lcm_timing/11c_lcm_timing_before_no_apps_assigned.png)
+*Before: no apps assigned.*
+
+![After, group added](screenshots/lcm_timing/11d_lcm_timing_after_sales_group_added.png)
+*Middle: Sales Team Auto added by the rule.*
+
+![After, SAML app assigned](screenshots/lcm_timing/11e_lcm_timing_after_saml_app_assigned.png)
+*After: Lab SAML App assigned through the group.*
+
+![System Log timing](screenshots/lcm_timing/11f_lcm_timing_system_log_timestamps.png)
+*End: the System Log shows the profile update, the group membership add, and the app assignment all stamped 15:21:15. The last two were done by Okta System, not by me.*
+
+The log only records whole seconds, so "same second" is the most I can honestly claim.
+
+**A small snag on the way.** Creating the test user with an `example.com` address failed: "In a free org, the email and secondary email domain must match the email domain of the org creator." The Add Person form also has no Department field, so I created the user first and set Department on the Profile tab. The Groups box on that form is not the same thing as the Department attribute, and the rule only reads the attribute.
+
 ### Real world mapping
 This is the "Mover" and "Joiner" idea from the JML lifecycle in one rule. When someone's department changes in the HR system, their group changes, and everything assigned to that group follows. The same pattern gets reused for Engineering, Finance, and every other department.
+
+---
+
+## Part 5: Leaver and mover test, did the access really go away?
+
+### Situation
+After I posted Part 3 someone asked me a sharp question: when SCIM deactivates an account, do you check that existing sessions and refresh tokens are also revoked, or only that the account status changes?
+
+I did not have a real answer yet, so I tested it.
+
+Picture a school badge. When a student leaves, crossing their name off the office roster is not the same as taking back the badge already in their pocket. If the badge still opens doors until it expires, the student is not really gone. In IAM terms, the roster is the **account** in an app, and the badge is a **token or session** that was already issued.
+
+### Build
+I used one test user, Jack Dempsey, who was assigned Lab SAML App, Lab OIDC App, and Lab SCIM App. I checked five things at three checkpoints:
+
+1. **SCIM account state** on my SCIM server (`active` true or false)
+2. **Access token**, using Okta's introspection endpoint (the "is this token still good?" check)
+3. **Refresh token**, by trying to trade it for a new access token
+4. **The access token decoded locally** on jwt.io (signature and `exp` only, the way a simple API would check it)
+5. **Jack's Okta session** (is he still signed in?)
+
+![Provisioning settings with Deactivate Users enabled](screenshots/leaver_test/14_leaver_test_precheck_deactivate_users_enabled.png)
+*Precheck: Provisioning To App has "Deactivate Users" turned on, which is what makes Okta send a SCIM request when access is removed.*
+
+![Jack with three apps assigned](screenshots/leaver_test/14_leaver_test_setup_jack_three_apps_assigned.png)
+*Setup: Jack with all three apps assigned.*
+
+### Snag: three problems before the test could start
+
+**1. The tunnel was offline.** Jack's Okta page showed "Not Found." The cause was simple: my SCIM server and ngrok tunnel were not running. I restarted both and confirmed with the server's health check.
+
+![Tunnel back online](screenshots/leaver_test/14_leaver_test_snag_tunnel_back_online_healthz.png)
+*The `/healthz` endpoint answering `ok` after restarting uvicorn and ngrok.*
+
+**2. Okta said "Bad Request" and nothing else.** When I told Okta to push a profile update, the Okta screen only said Bad Request with an empty message. The ngrok window showed `PUT` requests ending in `400`, but not why.
+
+![ngrok showing 400 responses](screenshots/leaver_test/14_leaver_test_snag_scim_ngrok_400_bad_request.png)
+*The tunnel's view: PUT requests answered with 400 Bad Request.*
+
+The real reason was only in my SCIM server's own log:
+
+![Server log showing the readOnly error](screenshots/leaver_test/14_leaver_test_snag_scim_readonly_id_error_server_log.png)
+*The server log: `Cannot modify readOnly field 'id'`.*
+
+Okta always includes `id` and `meta` in a profile update, and these fields are read only. The SCIM standard (RFC 7644) says a server should ignore read only fields on an update. This server rejected them instead. The `strict_mode` setting from Part 3 could not fix this, because it has no switch for this rule. So I changed the server's code: in `validate_update_request`, a read only field now gets skipped (`continue`) instead of raising an error.
+
+![The code fix](screenshots/leaver_test/14_leaver_test_fix_scim_server_ignore_readonly_fields.png)
+*The fix in `schema_validator.py`. The old error block is left commented out.*
+
+![Fix verified](screenshots/leaver_test/14_leaver_test_fix_verified_put_200_ok.png)
+*After the fix, the same PUT requests return `200 OK`.*
+
+**3. A false alarm on the first token check.** My first introspection of a brand new token returned `active: false`, which would have looked like a revoked token. It was not. I had pasted the whole token response (access token, refresh token, ID token, and scope) into the `token=` field instead of only the access token. Re running with just the access token returned `active: true`.
+
+![Bad token paste](screenshots/leaver_test/14_leaver_test_snag_introspect_false_positive_bad_token_paste.png)
+*A negative result only means something if the same check passes on a known good token first.*
+
+### Checkpoint 1: baseline (everything on)
+I signed Jack in with the authorization code flow in a private window, traded the code for tokens, and checked everything.
+
+![Auth code request setup](screenshots/leaver_test/14a_leaver_test_baseline_oidcdebugger_code_request_setup.png)
+*Beginning: OpenID Connect Debugger set up for the code flow, with the `offline_access` scope so a refresh token is issued.*
+
+![Authorization code success](screenshots/leaver_test/14a_leaver_test_baseline_auth_code_success.png)
+*The authorization code comes back.*
+
+![Token exchange](screenshots/leaver_test/14a_leaver_test_baseline_token_exchange_blurred.png)
+*Trading the code for tokens with curl. Secrets and token values are blurred.*
+
+![Access token active](screenshots/leaver_test/14a_leaver_test_baseline_introspect_active_true.png)
+*The access token introspects as `active: true`.*
+
+![Refresh exchange](screenshots/leaver_test/14a_leaver_test_baseline_refresh_exchange_new_access_token.png)
+*The refresh token trades for a new access token.*
+
+![SCIM account active](screenshots/leaver_test/14a_leaver_test_baseline_scim_active_true.png)
+*The SCIM server shows Jack's account as `active: true`.*
+
+### Checkpoint 2: mover (remove only the SCIM app)
+I removed Jack from Lab SCIM App and nothing else. This is what a person changing teams looks like for one app.
+
+![Unassign Lab SCIM App](screenshots/leaver_test/14b_leaver_test_okta_unassign_lab_scim_app_only.png)
+*Middle: Lab SCIM App removed from Jack.*
+
+![PATCH in server log](screenshots/leaver_test/14b_leaver_test_scim_unassign_patch_in_server_log.png)
+*Okta immediately sent a SCIM `PATCH` and my server answered `200 OK`.*
+
+![PATCH in ngrok](screenshots/leaver_test/14b_leaver_test_scim_unassign_patch_in_ngrok.png)
+*The same request from the tunnel's side.*
+
+![SCIM account inactive](screenshots/leaver_test/14c_leaver_test_after_scim_unassign_scim_active_false.png)
+*The SCIM account now shows `active: false`. The roster entry is gone.*
+
+![Refresh still works](screenshots/leaver_test/14c_leaver_test_after_scim_unassign_refresh_still_works.png)
+*But the refresh token still works and still hands out a new access token. The badge is still in his pocket.*
+
+Honest note: my "access token still active after unassign" check is the same screenshot as the baseline check, and neither has a timestamp, so I do not use it as separate proof. The refresh token test is the stronger evidence for this checkpoint.
+
+**Putting him back.** When I assigned Lab SCIM App again, Okta looked up the existing account by `userName`, patched it back to `active: true`, and pushed his profile. No duplicate account was created.
+
+![Reassign, server log](screenshots/leaver_test/14c_leaver_test_reassign_scim_reactivates_server_log.png)
+*Server log: lookup, PATCH, lookup, then PUT.*
+
+![Reassign, ngrok](screenshots/leaver_test/14c_leaver_test_reassign_scim_reactivates_ngrok.png)
+*The same sequence in the tunnel.*
+
+![Reassign, account active again](screenshots/leaver_test/14c_leaver_test_reassign_scim_active_true_again.png)
+*The SCIM account is `active: true` again.*
+
+### Checkpoint 3: leaver (deactivate Jack in Okta)
+This is the real leaver case. I deactivated Jack's whole Okta account.
+
+![Jack signed in before deactivation](screenshots/leaver_test/14d_leaver_test_before_deactivate_jack_dashboard_signed_in.png)
+*Jack signed in with his assigned apps. I recaptured this view after the test finished, so it shows the starting state but was not taken at the minute of the original run.*
+
+![Deactivate Jack](screenshots/leaver_test/14d_leaver_test_okta_deactivate_jack.png)
+*Middle: Jack deactivated in Okta.*
+
+![SCIM PATCH, server log](screenshots/leaver_test/14d_leaver_test_deactivate_scim_patch_server_log.png)
+*Okta sent the SCIM `PATCH` to my server again, answered `200 OK`.*
+
+![SCIM PATCH, ngrok](screenshots/leaver_test/14d_leaver_test_deactivate_scim_patch_ngrok.png)
+*The same request in the tunnel.*
+
+![SCIM account inactive](screenshots/leaver_test/14d_leaver_test_after_deactivate_scim_active_false.png)
+*The SCIM account is `active: false`.*
+
+![Access token inactive](screenshots/leaver_test/14d_leaver_test_after_okta_deactivate_access_token_inactive.png)
+*End: the same access token that was `active: true` now introspects as `active: false`.*
+
+![Refresh token rejected](screenshots/leaver_test/14d_leaver_test_after_okta_deactivate_refresh_token_rejected.png)
+*The refresh token is refused with `invalid_grant`: "The refresh token is invalid or expired."*
+
+![Okta session ended](screenshots/leaver_test/14d_leaver_test_after_deactivate_okta_session_ended_signin_page.png)
+*Jack's dashboard is back at the sign in page. His Okta session ended too.*
+
+### The catch
+![jwt.io still shows valid](screenshots/leaver_test/14e_leaver_test_jwt_still_decodes_after_revoke.png)
+*Even after revocation, pasting the dead access token into jwt.io still shows a valid signature and an `exp` time in the future.*
+
+An API that only checks the signature and expiry date has no way to know the token was revoked. It will keep accepting it until `exp`, which is up to one hour in this lab. Okta knows the token is dead, but only if somebody asks.
+
+### Results
+
+| Check | Baseline | After removing the SCIM app only | After deactivating the user in Okta |
+|---|---|---|---|
+| SCIM account `active` | true | false | false |
+| Access token (introspect) | active | not re checked with its own timestamp | inactive |
+| Refresh token (exchange) | works | still works | `invalid_grant` |
+| Access token (local JWT decode) | valid | valid | still valid until `exp` |
+| Okta session | signed in | signed in | ended |
+
+### What I learned
+* **SCIM deactivation changes the account, not the tokens.** Removing one app turned off the roster entry but left an issued refresh token working.
+* **Deactivating the user in Okta is stronger.** It sent the SCIM request and also killed the access token, the refresh token, and the session.
+* **Local JWT checks cannot see revocation.** The defenses are short access token lifetimes, and token introspection on sensitive APIs.
+
+### Honest limits
+* I know revocation had happened by my first check, about a minute after deactivation. I did not measure the exact second.
+* For the deactivated user I proved the refresh token is dead through the failed exchange, not through a second introspection call.
+* My SCIM server is a test server with no sessions of its own. "Session" here means Jack's Okta session.
+
+### Real world mapping
+This is the Leaver step of Joiner, Mover, Leaver. A status flag changing in an app is the easy part. An auditor will ask whether the person can still get in. A good leaver process turns off the account in every app, revokes tokens and sessions, and keeps access token lifetimes short so any gap is small.
 
 ---
 
@@ -412,6 +609,8 @@ This is the "Mover" and "Joiner" idea from the JML lifecycle in one rule. When s
 | OIDC app | Working after resolving four errors, both tokens issued and decoded | Screenshots 04 to 08, 09a, 09b, 09c |
 | SCIM provisioned app | Working after a missing user issue, user confirmed on the SCIM server | Screenshots 10 to 14 |
 | Automatic group rule | Working, 2 users placed by the rule, app access followed within 1 second | Screenshots 15, 16, 17 |
+| Clean timing test | New user moved from Marketing to Sales, group and app assigned in the same second | `screenshots/lcm_timing/` 11a to 11f |
+| Leaver and mover test | SCIM deactivation changed account state only. Okta user deactivation also revoked the access token, refresh token, and session | `screenshots/leaver_test/` series 14 to 14e |
 
 ---
 
@@ -425,6 +624,7 @@ The most useful habit in this lab was checking the result in the system that act
 | OIDC | Tokens can be issued but carry the wrong audience or scopes | Decoded both tokens and compared `aud`, `scp`, and `amr` | Different audiences as expected, MFA recorded in `amr` (after four setup errors, see Part 2) |
 | SCIM | A green banner only proves Okta reached the server, and mine was green while my user was missing | Queried the SCIM server directly with curl, more than once | My user present after the fix, `externalId` matches my Okta user ID. Cause was strict validation on the SCIM server (see Part 3) |
 | Group rule | An Active rule does not prove it fired | Checked membership and the System Log actor | Okta System added the user and the app in the same second |
+| Leaver | A SCIM `active: false` only proves the account flag changed | Introspected the access token, tried the refresh token, and checked the session after each step | Removing one app left the refresh token working. Deactivating the user killed tokens and session, but a locally decoded JWT still looked valid (see Part 5) |
 
 ---
 
@@ -436,7 +636,7 @@ The most useful habit in this lab was checking the result in the system that act
 * Replace the ngrok tunnel with a real, permanent HTTPS endpoint.
 * Keep strict validation on and fix the attribute mapping instead of turning validation off.
 * Back up a server config before replacing it. My update file did not include the custom entitlement type list.
-* Add a matching rule for **Leaver** events so access is removed when a department changes or a user is deactivated.
+* Drive **Leaver** events from an HR source instead of clicking Deactivate by hand, and keep access token lifetimes short or use token introspection on sensitive APIs, because a locally decoded JWT stays valid until it expires (see Part 5).
 * Enforce MFA with an authentication policy instead of relying on the user having enrolled.
 
 ---
@@ -455,6 +655,12 @@ The most useful habit in this lab was checking the result in the system that act
 * **Impact:** Four OIDC errors were cleared in about nine minutes, and tokens were issued roughly 30 seconds after the last fix.
 * **Learning:** Errors show up in layers, so fix one and read the next. And the system that holds the data is the source of truth, not the screen you configured it on.
 
+**"How do you verify that a leaver is really locked out?"**
+* **Problem:** A SCIM deactivation shows the account as inactive, but that does not prove the person cannot get in.
+* **Solution:** I tested it on a lab user at three checkpoints: baseline, one app removed, and the user deactivated. At each one I checked the SCIM account, the access token with introspection, the refresh token, a local JWT decode, and the Okta session.
+* **Impact:** Removing only the SCIM app left the refresh token working. Deactivating the user in Okta revoked the tokens and the session. A locally validated JWT still looked valid until it expired.
+* **Learning:** Account status and access are two different things. Pair deactivation with short token lifetimes or introspection.
+
 **"How does SCIM differ from SSO?"**
 SSO proves who you are when you show up. SCIM makes sure your account exists before you arrive and disappears when you leave.
 
@@ -470,6 +676,8 @@ The ID token tells the app who the user is and is meant for the app. The access 
 > Resolved a SAML application setup error by routing the assertion to a public test endpoint so the raw signed response could be inspected. Diagnosed and resolved four consecutive OIDC authorization errors (redirect URI, response type, and user assignment) by reading Okta's error messages, and traced a missing SCIM user to strict schema validation on the target server by verifying at the destination instead of trusting the Okta UI.
 >
 > Built a department based group rule that gave users application access within one second of a department change, verified in the Okta System Log.
+>
+> Tested leaver deprovisioning end to end: showed that a SCIM deactivation changes account state but leaves issued tokens working, while an Okta user deactivation revokes access tokens, refresh tokens, and the session, and documented the remaining risk of locally validated JWTs. Fixed a SCIM server that rejected read only fields on update by reading its log and following RFC 7644.
 
 *Only add a percentage or ticket reduction number if you have a measured manual baseline to compare against.*
 
@@ -502,7 +710,11 @@ okta_sso_lifecycle_management/
     ├── 15_lcm_rule_configuration.png
     ├── 16_lcm_group_membership_by_rule.png
     ├── 17_lcm_timing_system_log.png
-    └── 18_final_okta_applications_list.png
+    ├── 18_final_okta_applications_list.png
+    ├── lcm_timing/
+    │   └── 11a to 11f, the clean before and after timing run
+    └── leaver_test/
+        └── series 14 to 14e, the leaver and mover test
 ```
 
 *Built as part of the IAM Engineer Mentorship Program, Week 4. This is a lab environment with test data only.*
